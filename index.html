@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Acoustic Billiard Ball Interaction - Explosion Effect</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.js"></script>
+    <script src="https://unpkg.com/ml5@1.0.1/dist/ml5.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            background-color: #020617;
+            color: white;
+            font-family: sans-serif;
+            overflow: hidden;
+        }
+        #canvas-container {
+            position: relative;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8);
+            border: 2px solid #1e293b;
+        }
+        .ui-overlay {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(15, 23, 42, 0.85);
+            padding: 15px 20px;
+            border-radius: 12px;
+            pointer-events: none;
+            border: 1px solid #334155;
+            z-index: 10;
+        }
+        .status {
+            font-weight: bold;
+            color: #38bdf8;
+        }
+        .red-ball-notice {
+            color: #dc2626;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container">
+        <div class="ui-overlay">
+            <div>상태 <span id="status-text" class="status">시스템 준비 중</span></div>
+            <div style="font-size: 0.9rem; margin-top: 5px; color: #94a3b8;">
+                <span class="red-ball-notice">빨간 공을 터뜨려보세요!</span> (+2점)
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let video;
+        let bodyPose;
+        let poses = [];
+        let billiardBalls = [];
+        let particles = []; // 폭발 조각들을 저장할 배열
+        let audioCtx;
+        let modelLoaded = false;
+        
+        let bounceCount = 0;
+        let gameDuration = 30;
+        let remainingTime = 30;
+        let startTime;
+        let isGameStarted = false;
+        let isGameOver = false;
+
+        const canvasWidth = 960;
+        const canvasHeight = 720;
+        const faceTargets = ['nose', 'left_eye', 'right_eye', 'left_ear', 'right_ear'];
+
+        function initAudio() {
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            if (!isGameStarted && !isGameOver) {
+                isGameStarted = true;
+                startTime = millis();
+                bounceCount = 0;
+            } else if (isGameOver) {
+                isGameOver = false;
+                isGameStarted = true;
+                startTime = millis();
+                bounceCount = 0;
+                particles = [];
+                for (let b of billiardBalls) b.reset();
+            }
+        }
+
+        // 일반 공 소리 (나무 실로폰)
+        function playXylophoneSound(xPos, yPos) {
+            if (!audioCtx) return;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            const panner = audioCtx.createPanner();
+            panner.panningModel = 'HRTF';
+            const audioX = (xPos / width) * 2 - 1;
+            const audioY = -(yPos / height) * 2 + 1;
+            panner.positionX.value = audioX * 5;
+            panner.positionY.value = audioY * 2;
+            panner.positionZ.value = -1;
+            oscillator.type = 'triangle';
+            oscillator.frequency.setValueAtTime(350 + (1 - (yPos / height)) * 850, audioCtx.currentTime);
+            gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+            oscillator.connect(gainNode);
+            gainNode.connect(panner);
+            panner.connect(audioCtx.destination);
+            oscillator.start();
+            oscillator.stop(audioCtx.currentTime + 0.3);
+        }
+
+        // 빨간 공 전용 펑 소리 (폭발음)
+        function playPopSound(xPos, yPos) {
+            if (!audioCtx) return;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            
+            const oscillator = audioCtx.createOscillator();
+            const noise = audioCtx.createOscillator(); // 두 개의 파형을 섞어 타격감 생성
+            const gainNode = audioCtx.createGain();
+            const panner = audioCtx.createPanner();
+            
+            panner.panningModel = 'HRTF';
+            const audioX = (xPos / width) * 2 - 1;
+            panner.positionX.value = audioX * 5;
+            panner.positionZ.value = -1;
+
+            oscillator.type = 'sine';
+            // 주파수가 빠르게 떨어지면서 펑 소리를 냄
+            oscillator.frequency.setValueAtTime(800, audioCtx.currentTime);
+            oscillator.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.15);
+
+            gainNode.gain.setValueAtTime(0.8, audioCtx.currentTime);
+            gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+
+            oscillator.connect(gainNode);
+            gainNode.connect(panner);
+            panner.connect(audioCtx.destination);
+
+            oscillator.start();
+            oscillator.stop(audioCtx.currentTime + 0.2);
+        }
+
+        // 폭발 조각 클래스
+        class Particle {
+            constructor(x, y, col) {
+                this.x = x;
+                this.y = y;
+                this.velX = random(-5, 5);
+                this.velY = random(-10, 2);
+                this.size = random(5, 15);
+                this.color = col;
+                this.alpha = 255;
+                this.gravity = 0.3;
+            }
+            update() {
+                this.velY += this.gravity;
+                this.x += this.velX;
+                this.y += this.velY;
+                this.alpha -= 10;
+            }
+            draw() {
+                push();
+                noStroke();
+                let c = color(this.color.levels[0], this.color.levels[1], this.color.levels[2], this.alpha);
+                fill(c);
+                ellipse(this.x, this.y, this.size);
+                pop();
+            }
+        }
+
+        class BilliardBall {
+            constructor() {
+                this.reset();
+            }
+
+            reset() {
+                this.x = random(50, width - 50);
+                this.y = -random(100, 1200);
+                this.size = 55;
+                const colors = ['#fbbf24', '#2563eb', '#dc2626', '#7c3aed', '#f97316', '#16a34a', '#991b1b', '#1e293b'];
+                const selectedColor = random(colors);
+                this.ballColor = color(selectedColor);
+                this.isRed = (selectedColor === '#dc2626');
+                this.speed = random(2.5, 5);
+                this.velY = this.speed;
+                this.velX = random(-1.5, 1.5);
+                this.gravity = 0.18;
+                this.cooldown = 0;
+            }
+
+            update() {
+                if (isGameOver) return;
+                this.velY += this.gravity;
+                this.y += this.velY;
+                this.x += this.velX;
+                if (this.cooldown > 0) this.cooldown--;
+                if (this.y > height + this.size || this.x < -this.size || this.x > width + this.size) {
+                    this.reset();
+                }
+                if (this.y < 0 && this.velY < 0) this.velY *= -0.5;
+                if (this.cooldown === 0 && poses.length > 0) {
+                    for (let pose of poses) {
+                        for (let kp of pose.keypoints) {
+                            if (faceTargets.includes(kp.name) && kp.confidence > 0.4) {
+                                let d = dist(this.x, this.y, kp.x, kp.y);
+                                if (d < this.size / 2 + 25) {
+                                    if (this.isRed) this.explode();
+                                    else this.bounce(kp.x, kp.y);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            bounce(hitX, hitY) {
+                this.velY = -abs(this.velY) * 0.85 - 7; 
+                this.velX = (this.x - hitX) * 0.45;
+                this.cooldown = 12;
+                if (isGameStarted && !isGameOver) {
+                    bounceCount++;
+                    playXylophoneSound(this.x, this.y);
+                }
+            }
+
+            explode() {
+                if (isGameStarted && !isGameOver) {
+                    bounceCount += 2;
+                    playPopSound(this.x, this.y);
+                    // 조각 생성
+                    for (let i = 0; i < 15; i++) {
+                        particles.push(new Particle(this.x, this.y, this.ballColor));
+                    }
+                    this.reset();
+                }
+            }
+
+            draw() {
+                push();
+                translate(this.x, this.y);
+                noStroke();
+                fill(this.ballColor);
+                ellipse(0, 0, this.size);
+                fill(255, 255, 255, 160);
+                ellipse(-this.size * 0.2, -this.size * 0.2, this.size * 0.3);
+                pop();
+            }
+        }
+
+        function setup() {
+            const canvas = createCanvas(canvasWidth, canvasHeight);
+            canvas.parent('canvas-container');
+            video = createCapture(VIDEO);
+            video.size(canvasWidth, canvasHeight);
+            video.hide();
+            bodyPose = ml5.bodyPose("MoveNet", { flipped: false }, () => {
+                document.getElementById('status-text').innerText = '감지 시스템 가동';
+                modelLoaded = true;
+                bodyPose.detectStart(video, results => { poses = results; });
+            });
+            for (let i = 0; i < 12; i++) billiardBalls.push(new BilliardBall());
+            canvas.mousePressed(initAudio);
+        }
+
+        function draw() {
+            if (isGameStarted && !isGameOver) {
+                let elapsed = (millis() - startTime) / 1000;
+                remainingTime = max(0, gameDuration - elapsed);
+                if (remainingTime === 0) {
+                    isGameOver = true;
+                    isGameStarted = false;
+                }
+            }
+            push();
+            translate(width, 0);
+            scale(-1, 1);
+            image(video, 0, 0, width, height);
+            fill(15, 23, 42, 160);
+            rect(0, 0, width, height);
+            if (modelLoaded) {
+                if (poses.length > 0) {
+                    for (let pose of poses) {
+                        for (let kp of pose.keypoints) {
+                            if (faceTargets.includes(kp.name) && kp.confidence > 0.4) {
+                                noStroke();
+                                fill(56, 189, 248, 150);
+                                ellipse(kp.x, kp.y, 35, 35);
+                                fill(255, 255, 255, 255);
+                                ellipse(kp.x, kp.y, 12, 12);
+                            }
+                        }
+                    }
+                }
+                for (let b of billiardBalls) {
+                    b.update();
+                    b.draw();
+                }
+                // 조각 업데이트 및 그리기
+                for (let i = particles.length - 1; i >= 0; i--) {
+                    particles[i].update();
+                    particles[i].draw();
+                    if (particles[i].alpha <= 0) particles.splice(i, 1);
+                }
+            }
+            pop();
+
+            if (modelLoaded) {
+                textAlign(CENTER, TOP);
+                textSize(44); textStyle(BOLD);
+                fill(0, 180); text("SCORE " + bounceCount, width / 2 + 3, 33);
+                fill(56, 189, 248); text("SCORE " + bounceCount, width / 2, 30);
+                textSize(30);
+                fill(0, 180); text("TIME " + nf(remainingTime, 1, 1) + "s", width / 2 + 2, 82);
+                if (remainingTime < 5) fill(239, 68, 68); else fill(255);
+                text("TIME " + nf(remainingTime, 1, 1) + "s", width / 2, 80);
+
+                if (isGameOver) {
+                    fill(0, 220); rect(0, 0, width, height);
+                    fill(255); textSize(70); text("GAME OVER", width / 2, height / 2 - 60);
+                    textSize(40); text("FINAL SCORE: " + bounceCount, width / 2, height / 2 + 30);
+                    textSize(24); fill(38, 189, 248); text("화면을 클릭하여 다시 시작하세요", width / 2, height / 2 + 100);
+                }
+                if (!isGameStarted && !isGameOver) {
+                    fill(0, 150); rect(0, 0, width, height);
+                    fill(255); textSize(32); text("화면을 클릭하면 30초 대결이 시작됩니다", width / 2, height / 2);
+                    textSize(22); fill(220, 38, 38); text("빨간 공은 펑! 하고 터지면서 2점을 줍니다!", width / 2, height / 2 + 50);
+                }
+            }
+        }
+    </script>
+</body>
+</html>
